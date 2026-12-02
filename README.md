@@ -1,0 +1,79 @@
+# pxlrun
+
+`pxlrun` runs a load test and registers it at a run service: a start before the load tool starts, a beat every 5 minutes while it runs, and a stop with the summary when it ends. It works with Locust, Gatling and other tools.
+
+## Install
+
+Download the binary for your system from the latest release, or build it with Go 1.27:
+
+```bash
+go build -o pxlrun .
+```
+
+## Use
+
+Set your personal token in the environment, never on the command line:
+
+```bash
+export PXL_RUN_TOKEN=rt_...          # PowerShell: $env:PXL_RUN_TOKEN = "rt_..."
+```
+
+Then put `pxlrun` in front of your load tool, with `--` between them.
+
+Locust, with the same CSV prefix for both:
+
+```bash
+pxlrun -label soak-4h -kind soak -tool locust -csv out/soak -- \
+  locust -f locustfile.py --headless -u 50 -r 5 -t 4h --host https://your-gateway \
+         --csv out/soak --csv-full-history
+```
+
+Gatling, with the gatling-live-stats fork (see below):
+
+```bash
+pxlrun -label limit-1 -kind limit -tool gatling -- mvn gatling:test
+```
+
+Another tool, which writes a JSON summary with `rps`, `p50`, `p95`, `p99`, `error_rate` and optionally `load`:
+
+```bash
+pxlrun -label custom -kind other -tool other -summary out/summary.json -- ./my-tool
+```
+
+| Flag | Meaning |
+| --- | --- |
+| `-label` | the name of the run: 1 to 64 of `A-Z a-z 0-9 . _ : -` |
+| `-kind` | `limit`, `soak`, `compare`, `continuous` or `other` |
+| `-tool` | `locust`, `gatling` or `other` |
+| `-csv` | Locust: the prefix you also pass to `locust --csv` |
+| `-summary` | other tools: the JSON file with the summary |
+| `-commit` | the git commit of the system under test; by default `git rev-parse HEAD` in the current directory |
+| `-gatling-live` | Gatling: where the fork writes its live statistics; by default a temporary file |
+| `-beat` | the time between beats, 5 minutes by default |
+| `-stop-grace` | after Ctrl-C, how long the tool gets to finish its report, 60 seconds by default |
+
+## The run ID
+
+The load tool gets the run ID in the environment variable `RUN_ID`. Send it as the header `X-Run-Id` on every request, so the run shows up in your own traces and logs. Both examples in `examples/` do that.
+
+## Where the numbers come from
+
+The numbers come from the load tool itself:
+
+| Tool | Beat | Stop |
+| --- | --- | --- |
+| Locust | the last `Aggregated` row of `<prefix>_stats_history.csv`, which Locust writes every second (the master writes it when Locust runs distributed) | the `Aggregated` row of `<prefix>_stats.csv` |
+| Gatling with the fork | the last period of the live statistics file | the totals of the live statistics file |
+| Other | no numbers: the beat only says the run is alive | the `-summary` file |
+
+Without `--csv-full-history`, the percentiles in Locust's history are those of the whole run so far, not of the last seconds.
+
+## Gatling
+
+Open-source Gatling 3.12 and later gives no percentiles during a run. The fork [gatling-live-stats](https://github.com/PXL-Systems-Expert/gatling-live-stats) writes them to a file. Keep official Gatling and replace only `gatling-core`; `examples/gatling/pom.xml` shows how.
+
+GitHub Packages needs a token even for public packages: a server with id `gatling-live-stats` in `~/.m2/settings.xml`, with your GitHub username and a personal access token (classic) with the scope `read:packages`.
+
+## When a run does not count
+
+The service marks a run as aborted when no beat arrives for 15 minutes. `pxlrun` sends no stop when the load tool leaves no summary, so such a run also ends as aborted. Keep the reports and artifacts of every run.

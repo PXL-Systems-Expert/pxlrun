@@ -1,0 +1,64 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  A minimal Gatling project for registered runs. It uses official Gatling 3.16.1 and only replaces
+  gatling-core with the gatling-live-stats fork, which writes live statistics for pxlrun.
+
+  The fork comes from GitHub Packages, which needs a token even for public packages: put a server
+  with id "gatling-live-stats" in ~/.m2/settings.xml, with your GitHub username and a personal access
+  token (classic) with the scope read:packages.
+
+  Run it through the launcher (see the README): pxlrun -label smoke -kind other -tool gatling, then a
+  double dash, then: mvn gatling:test
+-->
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+         xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 https://maven.apache.org/xsd/maven-4.0.0.xsd">
+  <modelVersion>4.0.0</modelVersion>
+  <groupId>example</groupId>
+  <artifactId>load-tests</artifactId>
+  <version>1.0.0</version>
+
+  <properties>
+    <maven.compiler.release>21</maven.compiler.release>
+    <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+    <gatling.version>3.16.1</gatling.version>
+    <gatling-live-stats.version>3.16.1-live.1</gatling-live-stats.version>
+    <gatling-maven-plugin.version>4.22.4</gatling-maven-plugin.version>
+  </properties>
+
+  <repositories>
+    <repository>
+      <id>gatling-live-stats</id>
+      <url>https://maven.pkg.github.com/PXL-Systems-Expert/gatling-live-stats</url>
+    </repository>
+  </repositories>
+
+  <dependencyManagement>
+    <dependencies>
+      <!-- the only change: gatling-core from the fork -->
+      <dependency>
+        <groupId>io.gatling</groupId>
+        <artifactId>gatling-core</artifactId>
+        <version>${gatling-live-stats.version}</version>
+      </dependency>
+    </dependencies>
+  </dependencyManagement>
+
+  <dependencies>
+    <dependency>
+      <groupId>io.gatling.highcharts</groupId>
+      <artifactId>gatling-charts-highcharts</artifactId>
+      <version>${gatling.version}</version>
+      <scope>test</scope>
+    </dependency>
+  </dependencies>
+
+  <build>
+    <plugins>
+      <plugin>
+        <groupId>io.gatling</groupId>
+        <artifactId>gatling-maven-plugin</artifactId>
+        <version>${gatling-maven-plugin.version}</version>
+      </plugin>
+    </plugins>
+  </build>
+</project>

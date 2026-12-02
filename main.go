@@ -1,0 +1,262 @@
+// Command pxlrun runs a load test and registers it at the run service: a start before the tool
+// starts, a beat every 5 minutes while it runs, and a stop with the summary when it ends.
+//
+//	set PXL_RUN_TOKEN to your personal token (never on the command line), then:
+//
+//	pxlrun -label soak-4h -kind soak -tool locust -csv out/soak -- locust -f locustfile.py --headless --csv out/soak --csv-full-history ...
+//	pxlrun -label limit-1 -kind limit -tool gatling -- mvn gatling:test
+//	pxlrun -label custom -kind other -tool other -summary out/summary.json -- ./my-tool
+//
+// The tool gets the run ID in the environment variable RUN_ID; your test sends it as the header
+// X-Run-Id on every request, so the run shows up in your own traces and logs.
+package main
+
+import (
+	"bytes"
+	"encoding/json"
+	"errors"
+	"flag"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"os/exec"
+	"os/signal"
+	"path/filepath"
+	"strings"
+	"time"
+)
+
+const defaultURL = "https://v5aad3r6ep2gnyilxd3ylhx7he0bvxom.lambda-url.eu-central-1.on.aws/"
+
+type config struct {
+	url, token           string
+	label, kind, tool    string
+	commit               string
+	csvPrefix, summary   string
+	gatlingLive          string
+	beatEvery, stopGrace time.Duration
+	command              []string
+}
+
+func main() {
+	cfg, err := parseFlags(os.Args[1:])
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "pxlrun:", err)
+		os.Exit(2)
+	}
+	os.Exit(run(cfg))
+}
+
+func parseFlags(args []string) (config, error) {
+	fs := flag.NewFlagSet("pxlrun", flag.ContinueOnError)
+	var c config
+	fs.StringVar(&c.label, "label", "", "name of the run, 1-64 of A-Z a-z 0-9 . _ : - (required)")
+	fs.StringVar(&c.kind, "kind", "", "limit, soak, compare, continuous or other (required)")
+	fs.StringVar(&c.tool, "tool", "", "locust, gatling or other (required)")
+	fs.StringVar(&c.commit, "commit", "", "git commit of the system under test (default: git rev-parse HEAD here)")
+	fs.StringVar(&c.csvPrefix, "csv", "", "locust: the prefix you pass to locust --csv (required for -tool locust)")
+	fs.StringVar(&c.summary, "summary", "", "other: a JSON file with rps, p50, p95, p99, error_rate (and load) that your tool writes")
+	fs.StringVar(&c.gatlingLive, "gatling-live", "", "gatling: where the gatling-live-stats fork writes its live statistics (default: a temporary file)")
+	fs.DurationVar(&c.beatEvery, "beat", 5*time.Minute, "time between beats")
+	fs.DurationVar(&c.stopGrace, "stop-grace", 60*time.Second, "after Ctrl-C, how long the tool gets to finish before it is killed")
+	if err := fs.Parse(args); err != nil {
+		return c, err
+	}
+	c.command = fs.Args()
+	c.url = strings.TrimRight(envOr("PXL_RUN_URL", defaultURL), "/")
+	c.token = strings.TrimSpace(os.Getenv("PXL_RUN_TOKEN"))
+	switch {
+	case c.token == "":
+		return c, errors.New("set PXL_RUN_TOKEN to your personal token")
+	case c.label == "" || c.kind == "" || c.tool == "":
+		return c, errors.New("-label, -kind and -tool are required")
+	case len(c.command) == 0:
+		return c, errors.New("give the load tool command after --")
+	case c.tool == "locust" && c.csvPrefix == "":
+		return c, errors.New("-tool locust needs -csv <prefix>, the same prefix as locust --csv")
+	case c.tool == "other" && c.summary == "":
+		return c, errors.New("-tool other needs -summary <file>")
+	case c.tool != "locust" && c.tool != "gatling" && c.tool != "other":
+		return c, errors.New("-tool is locust, gatling or other")
+	case c.beatEvery < time.Minute:
+		return c, errors.New("-beat is at least 1m (the service refuses faster beats)")
+	}
+	if c.commit == "" {
+		out, err := exec.Command("git", "rev-parse", "HEAD").Output()
+		if err != nil {
+			return c, errors.New("no -commit given and git rev-parse HEAD failed here")
+		}
+		c.commit = strings.TrimSpace(string(out))
+	}
+	return c, nil
+}
+
+func envOr(k, def string) string {
+	if v := os.Getenv(k); v != "" {
+		return v
+	}
+	return def
+}
+
+// client talks to the run service.
+type client struct {
+	base, token string
+	http        *http.Client
+}
+
+func (cl *client) post(path string, body any, out any) error {
+	b, err := json.Marshal(body)
+	if err != nil {
+		return err
+	}
+	var lastErr error
+	for attempt := 0; attempt < 3; attempt++ {
+		req, _ := http.NewRequest(http.MethodPost, cl.base+path, bytes.NewReader(b))
+		req.Header.Set("Authorization", "Bearer "+cl.token)
+		req.Header.Set("Content-Type", "application/json")
+		resp, err := cl.http.Do(req)
+		if err != nil {
+			lastErr = err
+			time.Sleep(time.Duration(attempt+1) * 3 * time.Second)
+			continue
+		}
+		data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
+		resp.Body.Close()
+		if resp.StatusCode >= 500 {
+			lastErr = fmt.Errorf("%s: HTTP %d %s", path, resp.StatusCode, strings.TrimSpace(string(data)))
+			time.Sleep(time.Duration(attempt+1) * 3 * time.Second)
+			continue
+		}
+		if resp.StatusCode >= 300 {
+			return fmt.Errorf("%s: HTTP %d %s", path, resp.StatusCode, strings.TrimSpace(string(data)))
+		}
+		if out != nil {
+			return json.Unmarshal(data, out)
+		}
+		return nil
+	}
+	return lastErr
+}
+
+// source gives the live numbers and the summary of the chosen tool.
+type source struct {
+	live    func() (Numbers, error)
+	summary func(load *float64) (Numbers, error)
+}
+
+func sourceFor(c *config) source {
+	switch c.tool {
+	case "locust":
+		return source{live: func() (Numbers, error) { return locustLive(c.csvPrefix) },
+			summary: func(load *float64) (Numbers, error) { return locustSummary(c.csvPrefix, load) }}
+	case "gatling":
+		return source{live: func() (Numbers, error) { return gatlingLive(c.gatlingLive) },
+			summary: func(load *float64) (Numbers, error) { return gatlingSummary(c.gatlingLive, load) }}
+	}
+	return source{live: func() (Numbers, error) { return Numbers{}, errNoNumbers },
+		summary: func(*float64) (Numbers, error) { return jsonSummary(c.summary) }}
+}
+
+func run(c config) int {
+	cl := &client{base: c.url, token: c.token, http: &http.Client{Timeout: 20 * time.Second}}
+	if c.tool == "gatling" && c.gatlingLive == "" {
+		dir, err := os.MkdirTemp("", "pxlrun-gatling-")
+		if err != nil {
+			fmt.Fprintln(os.Stderr, "pxlrun:", err)
+			return 1
+		}
+		c.gatlingLive = filepath.Join(dir, "live.json")
+	}
+	src := sourceFor(&c)
+
+	var started struct {
+		RunID string `json:"run_id"`
+	}
+	if err := cl.post("/runs", map[string]string{"label": c.label, "tool": c.tool, "kind": c.kind, "commit": c.commit}, &started); err != nil {
+		fmt.Fprintln(os.Stderr, "pxlrun: could not register the start, the tool does not run:", err)
+		return 1
+	}
+	id := started.RunID
+	fmt.Fprintf(os.Stderr, "pxlrun: run %s registered; RUN_ID=%s, send it as the header X-Run-Id\n", id, id)
+
+	cmd := exec.Command(c.command[0], c.command[1:]...)
+	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
+	cmd.Env = append(os.Environ(), "RUN_ID="+id, "PXL_RUN_ID="+id)
+	if c.tool == "gatling" {
+		cmd.Env = append(cmd.Env, "GATLING_LIVE_STATS_FILE="+c.gatlingLive)
+	}
+	if err := cmd.Start(); err != nil {
+		fmt.Fprintln(os.Stderr, "pxlrun: could not start the tool:", err)
+		return 1 // the run gets no stop and ends as aborted after the grace time
+	}
+
+	// Ctrl-C reaches the tool directly (same console); pxlrun stays alive to send the stop.
+	interrupts := make(chan os.Signal, 2)
+	signal.Notify(interrupts, os.Interrupt)
+	done := make(chan error, 1)
+	go func() { done <- cmd.Wait() }()
+
+	ticker := time.NewTicker(c.beatEvery)
+	defer ticker.Stop()
+	var maxLoad *float64
+	var waitErr error
+loop:
+	for {
+		select {
+		case waitErr = <-done:
+			break loop
+		case <-interrupts:
+			fmt.Fprintf(os.Stderr, "pxlrun: interrupted; waiting up to %s for the tool to finish its report\n", c.stopGrace)
+			select {
+			case waitErr = <-done:
+			case <-time.After(c.stopGrace):
+				_ = cmd.Process.Kill()
+				waitErr = <-done
+			}
+			break loop
+		case <-ticker.C:
+			n, err := src.live()
+			body := any(map[string]any{})
+			if err == nil && n.complete() {
+				body = n
+				if n.Load != nil && (maxLoad == nil || *n.Load > *maxLoad) {
+					maxLoad = f(*n.Load)
+				}
+			} else if err != nil && !errors.Is(err, errNoNumbers) {
+				fmt.Fprintln(os.Stderr, "pxlrun: live numbers:", err)
+			}
+			if err := cl.post("/runs/"+id+"/beat", body, nil); err != nil {
+				fmt.Fprintln(os.Stderr, "pxlrun: beat not registered:", err)
+			}
+		}
+	}
+
+	code := exitCode(waitErr)
+	sum, err := src.summary(maxLoad)
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "pxlrun: no summary from the tool, so no stop; the run ends as aborted:", err)
+		return code
+	}
+	stop := struct {
+		Numbers
+		ExitCode int `json:"exit_code"`
+	}{sum, code}
+	if err := cl.post("/runs/"+id+"/stop", stop, nil); err != nil {
+		fmt.Fprintln(os.Stderr, "pxlrun: stop not registered:", err)
+		return code
+	}
+	fmt.Fprintf(os.Stderr, "pxlrun: run %s stopped and registered (exit code %d)\n", id, code)
+	return code
+}
+
+func exitCode(err error) int {
+	if err == nil {
+		return 0
+	}
+	var ee *exec.ExitError
+	if errors.As(err, &ee) {
+		return ee.ExitCode()
+	}
+	return 1
+}
