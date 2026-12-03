@@ -24,6 +24,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -110,29 +111,34 @@ func envOr(k, def string) string {
 type client struct {
 	base, token string
 	http        *http.Client
+	backoff     time.Duration // the first wait before a retry
 }
 
+// post sends a request to the run service. It retries network errors, 5xx answers and 429 (the
+// service, or AWS in front of it, is busy), with a growing wait that honours Retry-After.
 func (cl *client) post(path string, body any, out any) error {
 	b, err := json.Marshal(body)
 	if err != nil {
 		return err
 	}
 	var lastErr error
-	for attempt := 0; attempt < 3; attempt++ {
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if attempt > 0 {
+			time.Sleep(cl.wait(attempt, lastErr))
+		}
 		req, _ := http.NewRequest(http.MethodPost, cl.base+path, bytes.NewReader(b))
 		req.Header.Set("Authorization", "Bearer "+cl.token)
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := cl.http.Do(req)
 		if err != nil {
 			lastErr = err
-			time.Sleep(time.Duration(attempt+1) * 3 * time.Second)
 			continue
 		}
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
 		resp.Body.Close()
-		if resp.StatusCode >= 500 {
-			lastErr = fmt.Errorf("%s: HTTP %d %s", path, resp.StatusCode, strings.TrimSpace(string(data)))
-			time.Sleep(time.Duration(attempt+1) * 3 * time.Second)
+		if resp.StatusCode >= 500 || resp.StatusCode == http.StatusTooManyRequests {
+			lastErr = &retryError{status: resp.StatusCode, retryAfter: retryAfter(resp.Header.Get("Retry-After")),
+				msg: fmt.Sprintf("%s: HTTP %d %s", path, resp.StatusCode, strings.TrimSpace(string(data)))}
 			continue
 		}
 		if resp.StatusCode >= 300 {
@@ -144,6 +150,35 @@ func (cl *client) post(path string, body any, out any) error {
 		return nil
 	}
 	return lastErr
+}
+
+// maxAttempts is how often a request is tried: with the waits below, about 2 minutes in all.
+const maxAttempts = 6
+
+type retryError struct {
+	status     int
+	retryAfter time.Duration
+	msg        string
+}
+
+func (e *retryError) Error() string { return e.msg }
+
+// wait gives the pause before an attempt: 3, 6, 12, 24, 48 seconds, or Retry-After when the
+// service asks for longer, at most 60 seconds.
+func (cl *client) wait(attempt int, lastErr error) time.Duration {
+	d := cl.backoff << (attempt - 1)
+	var re *retryError
+	if errors.As(lastErr, &re) && re.retryAfter > d {
+		d = re.retryAfter
+	}
+	return min(d, 60*time.Second)
+}
+
+func retryAfter(v string) time.Duration {
+	if n, err := strconv.Atoi(strings.TrimSpace(v)); err == nil && n > 0 {
+		return time.Duration(n) * time.Second
+	}
+	return 0
 }
 
 // source gives the live numbers and the summary of the chosen tool.
@@ -169,7 +204,7 @@ func sourceFor(c *config) source {
 }
 
 func run(c config) int {
-	cl := &client{base: c.url, token: c.token, http: &http.Client{Timeout: 20 * time.Second}}
+	cl := &client{base: c.url, token: c.token, http: &http.Client{Timeout: 20 * time.Second}, backoff: 3 * time.Second}
 	if c.tool == "gatling" && c.gatlingLive == "" {
 		dir, err := os.MkdirTemp("", "pxlrun-gatling-")
 		if err != nil {
