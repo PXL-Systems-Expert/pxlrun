@@ -1,14 +1,18 @@
 package main
 
 import (
+	"bufio"
 	"encoding/csv"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
+	"time"
 )
 
 // Numbers is what a beat or a stop carries. A nil field is left out of the JSON.
@@ -217,4 +221,212 @@ func jsonSummary(path string) (Numbers, error) {
 		return Numbers{}, fmt.Errorf("%s needs rps, p50, p95, p99 and error_rate", path)
 	}
 	return n, nil
+}
+
+// ---- k6: the CSV output of "k6 run --out csv=<file>" -------------------------------------
+//
+// k6 adds a row per data point to the file, every second by default (K6_CSV_SAVE_INTERVAL). The
+// first three columns are metric_name, timestamp and metric_value. The timestamp is in seconds
+// by default (K6_CSV_TIME_FORMAT=unix); unix_milli, unix_micro, unix_nano, rfc3339 and
+// rfc3339_nano work too. pxlrun uses four metrics: http_reqs (1 per request), http_req_duration
+// (milliseconds), http_req_failed (0 or 1) and vus (the active virtual users).
+
+// k6Window is the time span of the live numbers in a beat, in seconds.
+const k6Window = 10.0
+
+// k6TailStart is how much of the end of the file a beat reads first; it doubles until the
+// window fits.
+const k6TailStart = 1 << 20
+
+type k6Stats struct {
+	seen            bool
+	first, last     float64
+	reqs            float64
+	failed, checked float64
+	durations       []float64
+	vus, maxVus     *float64
+}
+
+func (s *k6Stats) add(metric string, ts, v float64) {
+	if !s.seen || ts < s.first {
+		s.first = ts
+	}
+	if !s.seen || ts > s.last {
+		s.last = ts
+	}
+	s.seen = true
+	switch metric {
+	case "http_reqs":
+		s.reqs += v
+	case "http_req_duration":
+		s.durations = append(s.durations, v)
+	case "http_req_failed":
+		s.failed += v
+		s.checked++
+	case "vus":
+		s.vus = f(v)
+		if s.maxVus == nil || v > *s.maxVus {
+			s.maxVus = f(v)
+		}
+	}
+}
+
+// numbers gives the numbers over a span of seconds; load is the users to report.
+func (s *k6Stats) numbers(span float64, load *float64) (Numbers, error) {
+	if s.reqs == 0 || len(s.durations) == 0 || span <= 0 {
+		return Numbers{}, errNoNumbers
+	}
+	sort.Float64s(s.durations)
+	rate := 0.0
+	if s.checked > 0 {
+		rate = s.failed / s.checked
+	}
+	return Numbers{RPS: f(s.reqs / span), ErrorRate: f(rate), P50: f(percentile(s.durations, 50)),
+		P95: f(percentile(s.durations, 95)), P99: f(percentile(s.durations, 99)), Load: load}, nil
+}
+
+// percentile uses the nearest rank on sorted values.
+func percentile(sorted []float64, p float64) float64 {
+	i := int(math.Ceil(p/100*float64(len(sorted)))) - 1
+	if i < 0 {
+		i = 0
+	}
+	return sorted[i]
+}
+
+// k6Time reads a timestamp in any of k6's formats and gives seconds.
+func k6Time(s string) (float64, error) {
+	if v, err := strconv.ParseFloat(s, 64); err == nil {
+		switch {
+		case v > 1e17:
+			return v / 1e9, nil
+		case v > 1e14:
+			return v / 1e6, nil
+		case v > 1e11:
+			return v / 1e3, nil
+		}
+		return v, nil
+	}
+	t, err := time.Parse(time.RFC3339Nano, s)
+	if err != nil {
+		return 0, err
+	}
+	return float64(t.UnixNano()) / 1e9, nil
+}
+
+// k6Line reads the first three columns of a row. A row that k6 is still writing, or the header,
+// gives ok false.
+func k6Line(line string) (metric string, ts, v float64, ok bool) {
+	parts := strings.SplitN(line, ",", 4)
+	if len(parts) < 4 {
+		return "", 0, 0, false
+	}
+	ts, err1 := k6Time(parts[1])
+	v, err2 := strconv.ParseFloat(parts[2], 64)
+	if err1 != nil || err2 != nil {
+		return "", 0, 0, false
+	}
+	return parts[0], ts, v, true
+}
+
+func k6Header(fh *os.File) error {
+	line, err := bufio.NewReader(fh).ReadString('\n')
+	if err != nil {
+		return errNoNumbers
+	}
+	if !strings.HasPrefix(line, "metric_name,timestamp,metric_value,") {
+		return fmt.Errorf("%s does not look like k6 CSV output (k6 run --out csv=<file>)", fh.Name())
+	}
+	return nil
+}
+
+// k6Live gives the numbers of the last k6Window seconds. The last second may still be filling,
+// so the window ends at the start of the last timestamp in the file.
+func k6Live(path string) (Numbers, error) {
+	fh, err := os.Open(path)
+	if err != nil {
+		return Numbers{}, errNoNumbers
+	}
+	defer fh.Close()
+	if err := k6Header(fh); err != nil {
+		return Numbers{}, err
+	}
+	info, err := fh.Stat()
+	if err != nil {
+		return Numbers{}, err
+	}
+	for size := int64(k6TailStart); ; size *= 2 {
+		start := max(info.Size()-size, 0)
+		buf := make([]byte, info.Size()-start)
+		if _, err := fh.ReadAt(buf, start); err != nil && !errors.Is(err, io.EOF) {
+			return Numbers{}, err
+		}
+		lines := strings.Split(string(buf), "\n")
+		if start > 0 {
+			lines = lines[1:] // the first line is cut off
+		}
+		type point struct {
+			metric string
+			ts, v  float64
+		}
+		var points []point
+		first, last := math.Inf(1), math.Inf(-1)
+		for _, l := range lines {
+			if m, ts, v, ok := k6Line(l); ok {
+				points = append(points, point{m, ts, v})
+				first, last = math.Min(first, ts), math.Max(last, ts)
+			}
+		}
+		if len(points) == 0 {
+			if start == 0 {
+				return Numbers{}, errNoNumbers
+			}
+			continue
+		}
+		if start > 0 && first > last-k6Window {
+			continue // the window reaches back before this part of the file
+		}
+		span := math.Min(k6Window, last-first)
+		var s k6Stats
+		for _, p := range points {
+			if p.ts >= last-span && p.ts < last {
+				s.add(p.metric, p.ts, p.v)
+			}
+		}
+		return s.numbers(span, s.vus)
+	}
+}
+
+// k6Summary reads the whole file: the numbers of the whole run, with the most virtual users.
+func k6Summary(path string) (Numbers, error) {
+	fh, err := os.Open(path)
+	if err != nil {
+		return Numbers{}, errNoNumbers
+	}
+	defer fh.Close()
+	sc := bufio.NewScanner(fh)
+	sc.Buffer(make([]byte, 1<<16), 1<<20)
+	var s k6Stats
+	header := true
+	for sc.Scan() {
+		if header {
+			if !strings.HasPrefix(sc.Text(), "metric_name,timestamp,metric_value,") {
+				return Numbers{}, fmt.Errorf("%s does not look like k6 CSV output (k6 run --out csv=<file>)", path)
+			}
+			header = false
+			continue
+		}
+		if m, ts, v, ok := k6Line(sc.Text()); ok {
+			s.add(m, ts, v)
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return Numbers{}, err
+	}
+	// With timestamps in whole seconds, a run from second 100 to second 159 lasted 60 seconds.
+	span := s.last - s.first
+	if span == math.Trunc(span) {
+		span++
+	}
+	return s.numbers(span, s.maxVus)
 }

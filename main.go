@@ -5,6 +5,7 @@
 //
 //	pxlrun -label soak-4h -kind soak -tool locust -csv out/soak -- locust -f locustfile.py --headless --csv out/soak --csv-full-history ...
 //	pxlrun -label limit-1 -kind limit -tool gatling -- mvn gatling:test
+//	pxlrun -label limit-2 -kind limit -tool k6 -k6-csv out/limit-2.csv -- k6 run --out csv=out/limit-2.csv script.js
 //	pxlrun -label custom -kind other -tool other -summary out/summary.json -- ./my-tool
 //
 // The tool gets the run ID in the environment variable RUN_ID; your test sends it as the header
@@ -34,6 +35,7 @@ type config struct {
 	label, kind, tool    string
 	commit               string
 	csvPrefix, summary   string
+	k6CSV                string
 	gatlingLive          string
 	beatEvery, stopGrace time.Duration
 	command              []string
@@ -53,9 +55,10 @@ func parseFlags(args []string) (config, error) {
 	var c config
 	fs.StringVar(&c.label, "label", "", "name of the run, 1-64 of A-Z a-z 0-9 . _ : - (required)")
 	fs.StringVar(&c.kind, "kind", "", "limit, soak, compare, continuous or other (required)")
-	fs.StringVar(&c.tool, "tool", "", "locust, gatling or other (required)")
+	fs.StringVar(&c.tool, "tool", "", "locust, gatling, k6 or other (required)")
 	fs.StringVar(&c.commit, "commit", "", "git commit of the system under test (default: git rev-parse HEAD here)")
 	fs.StringVar(&c.csvPrefix, "csv", "", "locust: the prefix you pass to locust --csv (required for -tool locust)")
+	fs.StringVar(&c.k6CSV, "k6-csv", "", "k6: the file you pass to k6 run --out csv=<file> (required for -tool k6)")
 	fs.StringVar(&c.summary, "summary", "", "other: a JSON file with rps, p50, p95, p99, error_rate (and load) that your tool writes")
 	fs.StringVar(&c.gatlingLive, "gatling-live", "", "gatling: where the gatling-live-stats fork writes its live statistics (default: a temporary file)")
 	fs.DurationVar(&c.beatEvery, "beat", 5*time.Minute, "time between beats")
@@ -75,10 +78,14 @@ func parseFlags(args []string) (config, error) {
 		return c, errors.New("give the load tool command after --")
 	case c.tool == "locust" && c.csvPrefix == "":
 		return c, errors.New("-tool locust needs -csv <prefix>, the same prefix as locust --csv")
+	case c.tool == "k6" && c.k6CSV == "":
+		return c, errors.New("-tool k6 needs -k6-csv <file>, the same file as k6 run --out csv=<file>")
+	case c.tool == "k6" && strings.HasSuffix(c.k6CSV, ".gz"):
+		return c, errors.New("-k6-csv needs a plain CSV file, not .gz: pxlrun reads it while k6 writes it")
 	case c.tool == "other" && c.summary == "":
 		return c, errors.New("-tool other needs -summary <file>")
-	case c.tool != "locust" && c.tool != "gatling" && c.tool != "other":
-		return c, errors.New("-tool is locust, gatling or other")
+	case c.tool != "locust" && c.tool != "gatling" && c.tool != "k6" && c.tool != "other":
+		return c, errors.New("-tool is locust, gatling, k6 or other")
 	case c.beatEvery < time.Minute:
 		return c, errors.New("-beat is at least 1m (the service refuses faster beats)")
 	}
@@ -153,6 +160,9 @@ func sourceFor(c *config) source {
 	case "gatling":
 		return source{live: func() (Numbers, error) { return gatlingLive(c.gatlingLive) },
 			summary: func(load *float64) (Numbers, error) { return gatlingSummary(c.gatlingLive, load) }}
+	case "k6":
+		return source{live: func() (Numbers, error) { return k6Live(c.k6CSV) },
+			summary: func(*float64) (Numbers, error) { return k6Summary(c.k6CSV) }}
 	}
 	return source{live: func() (Numbers, error) { return Numbers{}, errNoNumbers },
 		summary: func(*float64) (Numbers, error) { return jsonSummary(c.summary) }}
@@ -169,6 +179,9 @@ func run(c config) int {
 		c.gatlingLive = filepath.Join(dir, "live.json")
 	}
 	src := sourceFor(&c)
+	if c.tool == "k6" && !strings.Contains(strings.Join(c.command, " "), filepath.Base(c.k6CSV)) {
+		fmt.Fprintf(os.Stderr, "pxlrun: warning: the command has no --out csv=%s, so pxlrun gets no numbers from k6\n", c.k6CSV)
+	}
 
 	var started struct {
 		RunID string `json:"run_id"`

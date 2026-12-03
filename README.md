@@ -1,6 +1,6 @@
 # pxlrun
 
-`pxlrun` runs a load test and registers it at a run service: a start before the load tool starts, a beat every 5 minutes while it runs, and a stop with the summary when it ends. It works with Locust, Gatling and other tools.
+`pxlrun` runs a load test and registers it at a run service: a start before the load tool starts, a beat every 5 minutes while it runs, and a stop with the summary when it ends. It works with Locust, Gatling, k6 and other tools.
 
 ## Install
 
@@ -34,6 +34,13 @@ Gatling, with the gatling-live-stats fork (see below):
 pxlrun -label limit-1 -kind limit -tool gatling -- mvn gatling:test
 ```
 
+k6, with the same CSV file for both:
+
+```bash
+pxlrun -label limit-2 -kind limit -tool k6 -k6-csv out/limit-2.csv -- \
+  k6 run --out csv=out/limit-2.csv script.js
+```
+
 Another tool, which writes a JSON summary with `rps`, `p50`, `p95`, `p99`, `error_rate` and optionally `load`:
 
 ```bash
@@ -44,8 +51,9 @@ pxlrun -label custom -kind other -tool other -summary out/summary.json -- ./my-t
 | --- | --- |
 | `-label` | the name of the run: 1 to 64 of `A-Z a-z 0-9 . _ : -` |
 | `-kind` | `limit`, `soak`, `compare`, `continuous` or `other` |
-| `-tool` | `locust`, `gatling` or `other` |
+| `-tool` | `locust`, `gatling`, `k6` or `other` |
 | `-csv` | Locust: the prefix you also pass to `locust --csv` |
+| `-k6-csv` | k6: the file you also pass to `k6 run --out csv=` |
 | `-summary` | other tools: the JSON file with the summary |
 | `-commit` | the git commit of the system under test; by default `git rev-parse HEAD` in the current directory |
 | `-gatling-live` | Gatling: where the fork writes its live statistics; by default a temporary file |
@@ -64,6 +72,7 @@ The numbers come from the load tool itself:
 | --- | --- | --- |
 | Locust | the last `Aggregated` row of `<prefix>_stats_history.csv`, which Locust writes every second (the master writes it when Locust runs distributed) | the `Aggregated` row of `<prefix>_stats.csv` |
 | Gatling with the fork | the last period of the live statistics file | the totals of the live statistics file |
+| k6 | the requests of the last 10 seconds in the CSV file | all requests in the CSV file |
 | Other | no numbers: the beat only says the run is alive | the `-summary` file |
 
 Without `--csv-full-history`, the percentiles in Locust's history are those of the whole run so far, not of the last seconds.
@@ -73,6 +82,16 @@ Without `--csv-full-history`, the percentiles in Locust's history are those of t
 Open-source Gatling 3.12 and later gives no percentiles during a run. The fork [gatling-live-stats](https://github.com/PXL-Systems-Expert/gatling-live-stats) writes them to a file. Keep official Gatling and replace only `gatling-core`; `examples/gatling/pom.xml` shows how.
 
 GitHub Packages needs a token even for public packages: a server with id `gatling-live-stats` in `~/.m2/settings.xml`, with your GitHub username and a personal access token (classic) with the scope `read:packages`.
+
+## k6
+
+pxlrun reads the CSV output of k6 while k6 writes it: `http_reqs`, `http_req_duration`, `http_req_failed` and `vus`.
+
+- every timestamp format of `K6_CSV_TIME_FORMAT` works
+- a gzipped file (`--out csv=file.gz`) does not work, because pxlrun cannot read it during the run
+- the file grows with every request, about 1.6 KB per request (4.8 MB for 3000 requests), so keep enough disk space for a long soak
+
+`examples/k6/script.js` shows the header.
 
 ## When a run does not count
 
