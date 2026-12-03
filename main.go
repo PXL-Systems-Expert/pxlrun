@@ -14,6 +14,8 @@ package main
 
 import (
 	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"flag"
@@ -29,7 +31,7 @@ import (
 	"time"
 )
 
-const defaultURL = "https://v5aad3r6ep2gnyilxd3ylhx7he0bvxom.lambda-url.eu-central-1.on.aws/"
+const defaultURL = "https://d3th4whvtjw6me.cloudfront.net/"
 
 type config struct {
 	url, token           string
@@ -121,13 +123,18 @@ func (cl *client) post(path string, body any, out any) error {
 	if err != nil {
 		return err
 	}
+	sum := sha256.Sum256(b)
+	bodyHash := hex.EncodeToString(sum[:])
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
 		if attempt > 0 {
 			time.Sleep(cl.wait(attempt, lastErr))
 		}
 		req, _ := http.NewRequest(http.MethodPost, cl.base+path, bytes.NewReader(b))
-		req.Header.Set("Authorization", "Bearer "+cl.token)
+		// The service runs behind CloudFront, which signs each call to the service with its own
+		// Authorization header and needs the SHA-256 of the body for that: the token goes in X-Run-Token.
+		req.Header.Set("X-Run-Token", cl.token)
+		req.Header.Set("X-Amz-Content-Sha256", bodyHash)
 		req.Header.Set("Content-Type", "application/json")
 		resp, err := cl.http.Do(req)
 		if err != nil {

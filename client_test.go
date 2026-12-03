@@ -1,6 +1,9 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"sync/atomic"
@@ -56,5 +59,20 @@ func TestWait(t *testing.T) {
 	}
 	if d := cl.wait(1, &retryError{retryAfter: 5 * time.Minute}); d != time.Minute {
 		t.Fatalf("cap %s", d)
+	}
+}
+
+func TestPostHeaders(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		sum := sha256.Sum256(b)
+		if r.Header.Get("X-Run-Token") != "rt_x" || r.Header.Get("X-Amz-Content-Sha256") != hex.EncodeToString(sum[:]) || r.Header.Get("Authorization") != "" {
+			w.WriteHeader(http.StatusBadRequest)
+		}
+	}))
+	defer srv.Close()
+	cl := &client{base: srv.URL, token: "rt_x", http: srv.Client(), backoff: time.Millisecond}
+	if err := cl.post("/runs", map[string]string{"label": "x"}, nil); err != nil {
+		t.Fatalf("headers: %v", err)
 	}
 }

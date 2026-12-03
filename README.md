@@ -98,3 +98,5 @@ pxlrun reads the CSV output of k6 while k6 writes it: `http_reqs`, `http_req_dur
 The service marks a run as aborted when no beat arrives for 15 minutes. `pxlrun` sends no stop when the load tool leaves no summary, so such a run also ends as aborted. Keep the reports and artifacts of every run.
 
 When the service does not answer, answers with HTTP 5xx or with HTTP 429 (too many calls at once), `pxlrun` tries the call again up to 5 times, after 3, 6, 12, 24 and 48 seconds, or later when the answer carries Retry-After (at most 60 seconds). Other errors, such as HTTP 401 for a wrong token, are not retried.
+
+Since 0.4.0 `pxlrun` calls the service through CloudFront, with the token in the header `X-Run-Token`. Versions before 0.4.0 no longer reach the service: update.
