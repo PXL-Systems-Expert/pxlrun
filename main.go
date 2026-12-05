@@ -21,7 +21,9 @@ import (
 	"flag"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -73,7 +75,11 @@ func parseFlags(args []string) (config, error) {
 	}
 	c.command = fs.Args()
 	c.ceilingEvery, c.noRate = ceilingEvery, ceilingNoRate
-	c.url = strings.TrimRight(envOr("PXL_RUN_URL", defaultURL), "/")
+	u, err := serviceURL(envOr("PXL_RUN_URL", defaultURL))
+	if err != nil {
+		return c, err
+	}
+	c.url = u
 	c.token = strings.TrimSpace(os.Getenv("PXL_RUN_TOKEN"))
 	switch {
 	case c.token == "":
@@ -103,6 +109,51 @@ func parseFlags(args []string) (config, error) {
 		c.commit = strings.TrimSpace(string(out))
 	}
 	return c, nil
+}
+
+// serviceURL checks PXL_RUN_URL: the token travels with every call, so only https, or plain http
+// to this computer itself (a run service started locally for a test).
+func serviceURL(raw string) (string, error) {
+	u, err := url.Parse(strings.TrimSpace(raw))
+	if err != nil || u.Host == "" {
+		return "", fmt.Errorf("PXL_RUN_URL %q is not a URL like https://host/", raw)
+	}
+	switch {
+	case u.Scheme == "https":
+	case u.Scheme == "http" && isLoopback(u.Hostname()):
+	default:
+		return "", fmt.Errorf("PXL_RUN_URL %q: pxlrun sends your token only over https (plain http only to localhost)", raw)
+	}
+	return strings.TrimRight(u.String(), "/"), nil
+}
+
+func isLoopback(host string) bool {
+	if strings.EqualFold(host, "localhost") {
+		return true
+	}
+	ip := net.ParseIP(host)
+	return ip != nil && ip.IsLoopback()
+}
+
+// newHTTPClient follows no redirect: Go would send X-Run-Token along to wherever it points. A
+// redirect comes back as an answer of its own, which post reports and does not retry.
+func newHTTPClient() *http.Client {
+	return &http.Client{Timeout: 20 * time.Second,
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+// toolEnv is pxlrun's environment for the load tool, without PXL_RUN_TOKEN: the tool, its
+// scripts and their packages never need the token. Windows ignores case in variable names.
+func toolEnv(environ []string, id string) []string {
+	env := make([]string, 0, len(environ)+2)
+	for _, kv := range environ {
+		name, _, _ := strings.Cut(kv, "=")
+		if strings.EqualFold(name, "PXL_RUN_TOKEN") {
+			continue
+		}
+		env = append(env, kv)
+	}
+	return append(env, "RUN_ID="+id, "PXL_RUN_ID="+id)
 }
 
 func envOr(k, def string) string {
@@ -153,6 +204,10 @@ func (cl *client) post(path string, body any, out any) error {
 			continue
 		}
 		if resp.StatusCode >= 300 {
+			if resp.StatusCode < 400 {
+				return fmt.Errorf("%s: HTTP %d redirect to %q; pxlrun follows no redirect, check PXL_RUN_URL",
+					path, resp.StatusCode, resp.Header.Get("Location"))
+			}
 			return fmt.Errorf("%s: HTTP %d %s", path, resp.StatusCode, strings.TrimSpace(string(data)))
 		}
 		if out != nil {
@@ -220,7 +275,7 @@ func sourceFor(c *config) source {
 }
 
 func run(c config) int {
-	cl := &client{base: c.url, token: c.token, http: &http.Client{Timeout: 20 * time.Second}, backoff: 3 * time.Second}
+	cl := &client{base: c.url, token: c.token, http: newHTTPClient(), backoff: 3 * time.Second}
 	if c.tool == "gatling" && c.gatlingLive == "" {
 		dir, err := os.MkdirTemp("", "pxlrun-gatling-")
 		if err != nil {
@@ -253,7 +308,7 @@ func run(c config) int {
 
 	cmd := exec.Command(c.command[0], c.command[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
-	cmd.Env = append(os.Environ(), "RUN_ID="+id, "PXL_RUN_ID="+id)
+	cmd.Env = toolEnv(os.Environ(), id)
 	if c.tool == "gatling" {
 		cmd.Env = append(cmd.Env, "GATLING_LIVE_STATS_FILE="+c.gatlingLive)
 	}

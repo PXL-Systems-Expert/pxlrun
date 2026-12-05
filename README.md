@@ -18,9 +18,11 @@ Set your personal token in the environment, never on the command line:
 export PXL_RUN_TOKEN=rt_...          # PowerShell: $env:PXL_RUN_TOKEN = "rt_..."
 ```
 
-Then put `pxlrun` in front of your load tool, with `--` between them.
+`pxlrun` keeps the token to itself: the load tool and its scripts do not get `PXL_RUN_TOKEN` in their environment. The token goes only over https: `PXL_RUN_URL`, which you rarely need, must start with `https://` (plain `http://` only to `localhost`), and `pxlrun` follows no redirect.
 
-Locust, with the same CSV prefix for both:
+Then put `pxlrun` in front of your load tool, with `--` between them. The examples below show the flags; the run lengths are those of Systems Expert. PXL Relay has its own limits: see [PXL Relay](#pxl-relay).
+
+Locust, a soak test of 4 hours, with the same CSV prefix for both:
 
 ```bash
 pxlrun -label soak-4h -kind soak -tool locust -csv out/soak -- \
@@ -93,6 +95,20 @@ pxlrun reads the CSV output of k6 while k6 writes it: `http_reqs`, `http_req_dur
 
 `examples/k6/script.js` shows the header.
 
+## PXL Relay
+
+PXL Relay (AUT2) uses the same `pxlrun` with a ceiling for its project: at most 20 requests/s and 65 minutes per run (see [The ceiling](#the-ceiling)). So the 4-hour soak above is a Systems Expert example; in PXL Relay a run that is still going after 65 minutes is stopped.
+
+The scripts in `examples/` show only how to wire a load tool to `pxlrun`: the CSV files, the run ID in `X-Run-Id`, the fork for Gatling. They all send `GET /healthz`, and the k6 and Locust examples use a closed model: a fixed number of virtual users who each wait for their answer before the next request. PXL Relay requires an open model, which sends at a set rate whether answers come back or not, against the endpoints of your own system. That load test is yours to write; there is no given one.
+
+You may adapt `pxlrun`, for example to read another tool's numbers. For PXL Relay an adapted build is still `pxlrun` only when it keeps doing what makes a run count:
+
+- it registers every run at the start, sends the beats and sends the stop with the summary, as this version does
+- it applies both limits of the ceiling the service sends, and stops the load tool with every process it started
+- it sends `X-Run-Ceiling: 1` only when it does that
+
+The service keeps the maximum duration itself as well: a PXL Relay run without a stop 70 minutes after its start (65 plus 5 minutes for the stop) counts as aborted, whatever its beats.
+
 ## The ceiling
 
 A project can have a ceiling: a maximum send rate and a maximum duration per run (PXL Relay: 20 requests/s and 65 minutes). The service sends the ceiling of your project when the run starts, and `pxlrun` prints it. It keeps a run from tripping the brake of your AWS account. `pxlrun` stops the load tool, with every process the tool started, at once:
@@ -109,8 +125,8 @@ On macOS and Linux the tool then runs in a process group of its own and gets no 
 
 ## When a run does not count
 
-The service marks a run as aborted when no beat arrives for 15 minutes. `pxlrun` sends no stop when the load tool leaves no summary, so such a run also ends as aborted. Keep the reports and artifacts of every run.
+The service marks a run as aborted when no beat arrives for 15 minutes, and, in a project with a maximum duration, when it has no stop 5 minutes after that duration. `pxlrun` sends no stop when the load tool leaves no summary, so such a run also ends as aborted. Keep the reports and artifacts of every run.
 
 When the service does not answer, answers with HTTP 5xx or with HTTP 429 (too many calls at once), `pxlrun` tries the call again up to 5 times, after 3, 6, 12, 24 and 48 seconds, or later when the answer carries Retry-After (at most 60 seconds). Other errors, such as HTTP 401 for a wrong token, are not retried.
 
-Since 0.4.0 `pxlrun` calls the service through CloudFront, with the token in the header `X-Run-Token`. Versions before 0.4.0 no longer reach the service: update.
+Since 0.4.0 `pxlrun` calls the service through CloudFront, with the token in the header `X-Run-Token`. That is the run service's own CloudFront, run by the lecturer, not one in your AWS account. Versions before 0.4.0 no longer reach the service: update.

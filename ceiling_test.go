@@ -227,6 +227,12 @@ func TestHelperProcess(t *testing.T) {
 	switch {
 	case mode == "exit0":
 		os.Exit(0)
+	case mode == "env":
+		// Exit 0 only when the token stayed with pxlrun and the run ID arrived.
+		if _, ok := os.LookupEnv("PXL_RUN_TOKEN"); ok || os.Getenv("RUN_ID") == "" {
+			os.Exit(7)
+		}
+		os.Exit(0)
 	case mode == "sleep":
 		time.Sleep(time.Minute)
 		os.Exit(0)
@@ -291,6 +297,16 @@ func TestTreeKillStopsTheToolAndWhatItStarted(t *testing.T) {
 	time.Sleep(500 * time.Millisecond)
 	if after := readCount(t, count); after != before {
 		t.Fatalf("the grandchild still runs after the kill: %s, then %s", before, after)
+	}
+}
+
+func TestRunKeepsTheTokenFromTheTool(t *testing.T) {
+	fs := newFakeService(t, `{"max_rps":20,"max_minutes":65}`)
+	dir := t.TempDir()
+	write(t, dir, "live.json", gatlingLiveJSON(50, 10))
+	t.Setenv("PXL_RUN_TOKEN", "rt_secret")
+	if code := run(testConfig(fs.srv.URL, filepath.Join(dir, "live.json"), "env", t)); code != 0 {
+		t.Fatalf("the tool saw PXL_RUN_TOKEN, or no RUN_ID: exit code %d", code)
 	}
 }
 
