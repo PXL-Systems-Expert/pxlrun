@@ -1,9 +1,9 @@
 // Command pxlrun runs a load test and registers it at the run service: a start before the tool
 // starts, a beat every 5 minutes while it runs, and a stop with the summary when it ends.
 //
-//	set PXL_RUN_TOKEN to your personal token (never on the command line), then:
+//	set PXL_RUN_TOKEN to your personal token (never on the command line), or give -env-file .env, then:
 //
-//	pxlrun -label soak-4h -kind soak -tool locust -csv out/soak -- locust -f locustfile.py --headless --csv out/soak --csv-full-history ...
+//	pxlrun -env-file .env -label soak-2h -kind soak -tool locust -csv out/soak -- locust -f locustfile.py --headless --csv out/soak --csv-full-history ...
 //	pxlrun -label limit-1 -kind limit -tool gatling -- mvn gatling:test
 //	pxlrun -label limit-2 -kind limit -tool k6 -k6-csv out/limit-2.csv -- k6 run --out csv=out/limit-2.csv script.js
 //	pxlrun -label custom -kind other -tool other -summary out/summary.json -- ./my-tool
@@ -70,20 +70,40 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&c.gatlingLive, "gatling-live", "", "gatling: where the gatling-live-stats fork writes its live statistics (default: a temporary file)")
 	fs.DurationVar(&c.beatEvery, "beat", 5*time.Minute, "time between beats")
 	fs.DurationVar(&c.stopGrace, "stop-grace", 60*time.Second, "after Ctrl-C, how long the tool gets to finish before it is killed")
+	envFile := fs.String("env-file", "", "a .env file to read PXL_RUN_TOKEN and PXL_RUN_URL from; a value in the environment wins")
 	if err := fs.Parse(args); err != nil {
 		return c, err
 	}
 	c.command = fs.Args()
 	c.ceilingEvery, c.noRate = ceilingEvery, ceilingNoRate
-	u, err := serviceURL(envOr("PXL_RUN_URL", defaultURL))
+	fileEnv := map[string]string{}
+	if *envFile != "" {
+		var err error
+		if fileEnv, err = readEnvFile(*envFile, "PXL_RUN_TOKEN", "PXL_RUN_URL"); err != nil {
+			return c, fmt.Errorf("-env-file: %w", err)
+		}
+	}
+	setting := func(k string) string {
+		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+			return v
+		}
+		return fileEnv[k]
+	}
+	rawURL := setting("PXL_RUN_URL")
+	if rawURL == "" {
+		rawURL = defaultURL
+	}
+	u, err := serviceURL(rawURL)
 	if err != nil {
 		return c, err
 	}
 	c.url = u
-	c.token = strings.TrimSpace(os.Getenv("PXL_RUN_TOKEN"))
+	c.token = setting("PXL_RUN_TOKEN")
 	switch {
+	case c.token == "" && *envFile != "":
+		return c, fmt.Errorf("PXL_RUN_TOKEN is neither in the environment nor in %s", *envFile)
 	case c.token == "":
-		return c, errors.New("set PXL_RUN_TOKEN to your personal token")
+		return c, errors.New("set PXL_RUN_TOKEN to your personal token, or give -env-file .env")
 	case c.label == "" || c.kind == "" || c.tool == "":
 		return c, errors.New("-label, -kind and -tool are required")
 	case len(c.command) == 0:
@@ -156,11 +176,34 @@ func toolEnv(environ []string, id string) []string {
 	return append(env, "RUN_ID="+id, "PXL_RUN_ID="+id)
 }
 
-func envOr(k, def string) string {
-	if v := os.Getenv(k); v != "" {
-		return v
+// readEnvFile reads the given keys from a .env file: lines KEY=VALUE, optionally after "export ",
+// with the value optionally in single or double quotes. Other keys, comments and lines that are
+// no assignment (such as the lines of a multi-line private key) are skipped. The values stay in
+// pxlrun: they never enter the environment, so the load tool does not get them.
+func readEnvFile(path string, keys ...string) (map[string]string, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
 	}
-	return def
+	want := map[string]bool{}
+	for _, k := range keys {
+		want[k] = true
+	}
+	found := map[string]string{}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(strings.TrimSuffix(line, "\r"))
+		line = strings.TrimPrefix(line, "export ")
+		name, value, ok := strings.Cut(line, "=")
+		if !ok || !want[strings.TrimSpace(name)] {
+			continue
+		}
+		value = strings.TrimSpace(value)
+		if len(value) >= 2 && (value[0] == '"' || value[0] == '\'') && value[len(value)-1] == value[0] {
+			value = value[1 : len(value)-1]
+		}
+		found[strings.TrimSpace(name)] = strings.TrimSpace(value)
+	}
+	return found, nil
 }
 
 // client talks to the run service.

@@ -18,15 +18,17 @@ Set your personal token in the environment, never on the command line:
 export PXL_RUN_TOKEN=rt_...          # PowerShell: $env:PXL_RUN_TOKEN = "rt_..."
 ```
 
+Or keep it in a `.env` file that Git ignores, as a line `PXL_RUN_TOKEN=rt_...`, and give `-env-file .env`. `pxlrun` reads only `PXL_RUN_TOKEN` and `PXL_RUN_URL` from that file; a value in the environment wins.
+
 `pxlrun` keeps the token to itself: the load tool and its scripts do not get `PXL_RUN_TOKEN` in their environment. The token goes only over https: `PXL_RUN_URL`, which you rarely need, must start with `https://` (plain `http://` only to `localhost`), and `pxlrun` follows no redirect.
 
 Then put `pxlrun` in front of your load tool, with `--` between them. The examples below show the flags; the run lengths are those of Systems Expert. PXL Relay has its own limits: see [PXL Relay](#pxl-relay).
 
-Locust, a soak test of 4 hours, with the same CSV prefix for both:
+Locust, a soak test of 2 hours, with the token from `.env` and the same CSV prefix for both:
 
 ```bash
-pxlrun -label soak-4h -kind soak -tool locust -csv out/soak -- \
-  locust -f locustfile.py --headless -u 50 -r 5 -t 4h --host https://your-gateway \
+pxlrun -env-file .env -label soak-2h -kind soak -tool locust -csv out/soak -- \
+  locust -f locustfile.py --headless -u 50 -r 5 -t 2h --host https://your-gateway \
          --csv out/soak --csv-full-history
 ```
 
@@ -57,6 +59,7 @@ pxlrun -label custom -kind other -tool other -summary out/summary.json -- ./my-t
 | `-csv` | Locust: the prefix you also pass to `locust --csv` |
 | `-k6-csv` | k6: the file you also pass to `k6 run --out csv=` |
 | `-summary` | other tools: the JSON file with the summary |
+| `-env-file` | a `.env` file to read `PXL_RUN_TOKEN` and `PXL_RUN_URL` from; a value in the environment wins |
 | `-commit` | the git commit of the system under test; by default `git rev-parse HEAD` in the current directory |
 | `-gatling-live` | Gatling: where the fork writes its live statistics; by default a temporary file |
 | `-beat` | the time between beats, 5 minutes by default |
@@ -97,7 +100,7 @@ pxlrun reads the CSV output of k6 while k6 writes it: `http_reqs`, `http_req_dur
 
 ## PXL Relay
 
-PXL Relay (AUT2) uses the same `pxlrun` with a ceiling for its project: at most 20 requests/s and 65 minutes per run (see [The ceiling](#the-ceiling)). So the 4-hour soak above is a Systems Expert example; in PXL Relay a run that is still going after 65 minutes is stopped.
+PXL Relay (AUT2) uses the same `pxlrun` with a ceiling for its project: at most 20 requests/s and 65 minutes per run (see [The ceiling](#the-ceiling)). So the 2-hour soak above is a Systems Expert example; in PXL Relay a run that is still going after 65 minutes is stopped.
 
 The scripts in `examples/` show only how to wire a load tool to `pxlrun`: the CSV files, the run ID in `X-Run-Id`, the fork for Gatling. They all send `GET /healthz`, and the k6 and Locust examples use a closed model: a fixed number of virtual users who each wait for their answer before the next request. PXL Relay requires an open model, which sends at a set rate whether answers come back or not, against the endpoints of your own system. That load test is yours to write; there is no given one.
 
