@@ -93,6 +93,20 @@ pxlrun reads the CSV output of k6 while k6 writes it: `http_reqs`, `http_req_dur
 
 `examples/k6/script.js` shows the header.
 
+## The ceiling
+
+A project can have a ceiling: a maximum send rate and a maximum duration per run (PXL Relay: 20 requests/s and 65 minutes). The service sends the ceiling of your project when the run starts, and `pxlrun` prints it. It keeps a run from tripping the brake of your AWS account. `pxlrun` stops the load tool, with every process the tool started, at once:
+
+- when the send rate is above the maximum for 30 seconds in a row: 6 readings, 5 seconds apart, as the tool measures it (Locust over its last 10 seconds, k6 over the last 10 seconds of the CSV file, Gatling over the last 5 seconds of the fork's live statistics); noise around the maximum or a short peak does not stop it
+- when the run reaches the maximum duration
+- when the project has a maximum rate and `pxlrun` gets no send rate from the tool for 60 seconds, at the start or later: Locust needs `--csv` with the same prefix as `-csv`, k6 `--out csv=` with the same file as `-k6-csv`, Gatling the gatling-live-stats fork; official Gatling gives no rate during a run, so it is stopped after 60 seconds
+
+The rate counts the requests that ended (a response, an error or a timeout) per second. After a stop by the ceiling, `pxlrun` registers the stop with the summary the tool wrote so far and the reason, and exits with code 3. A project with a maximum rate does not take `-tool other`, which gives no numbers during a run.
+
+On macOS and Linux the tool then runs in a process group of its own and gets no keyboard input; `pxlrun` passes your Ctrl-C on to it. On Windows the tool runs in a job object, and when `pxlrun` ends, what is left of the tool ends too.
+
+`pxlrun` tells the service that it applies the ceiling, in the header `X-Run-Ceiling`. The service refuses to start a run of a project with a ceiling without it: update to 0.5.0 or later.
+
 ## When a run does not count
 
 The service marks a run as aborted when no beat arrives for 15 minutes. `pxlrun` sends no stop when the load tool leaves no summary, so such a run also ends as aborted. Keep the reports and artifacts of every run.

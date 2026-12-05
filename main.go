@@ -42,6 +42,8 @@ type config struct {
 	gatlingLive          string
 	beatEvery, stopGrace time.Duration
 	command              []string
+	// ceilingEvery and noRate are ceilingEvery and ceilingNoRate; the tests make them shorter.
+	ceilingEvery, noRate time.Duration
 }
 
 func main() {
@@ -70,6 +72,7 @@ func parseFlags(args []string) (config, error) {
 		return c, err
 	}
 	c.command = fs.Args()
+	c.ceilingEvery, c.noRate = ceilingEvery, ceilingNoRate
 	c.url = strings.TrimRight(envOr("PXL_RUN_URL", defaultURL), "/")
 	c.token = strings.TrimSpace(os.Getenv("PXL_RUN_TOKEN"))
 	switch {
@@ -136,6 +139,7 @@ func (cl *client) post(path string, body any, out any) error {
 		req.Header.Set("X-Run-Token", cl.token)
 		req.Header.Set("X-Amz-Content-Sha256", bodyHash)
 		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set(CeilingHeader, "1")
 		resp, err := cl.http.Do(req)
 		if err != nil {
 			lastErr = err
@@ -188,9 +192,10 @@ func retryAfter(v string) time.Duration {
 	return 0
 }
 
-// source gives the live numbers and the summary of the chosen tool.
+// source gives the live numbers, the send rate and the summary of the chosen tool.
 type source struct {
 	live    func() (Numbers, error)
+	rate    func() (float64, error)
 	summary func(load *float64) (Numbers, error)
 }
 
@@ -198,15 +203,19 @@ func sourceFor(c *config) source {
 	switch c.tool {
 	case "locust":
 		return source{live: func() (Numbers, error) { return locustLive(c.csvPrefix) },
+			rate:    func() (float64, error) { return locustRate(c.csvPrefix) },
 			summary: func(load *float64) (Numbers, error) { return locustSummary(c.csvPrefix, load) }}
 	case "gatling":
 		return source{live: func() (Numbers, error) { return gatlingLive(c.gatlingLive) },
+			rate:    func() (float64, error) { return gatlingRate(c.gatlingLive) },
 			summary: func(load *float64) (Numbers, error) { return gatlingSummary(c.gatlingLive, load) }}
 	case "k6":
 		return source{live: func() (Numbers, error) { return k6Live(c.k6CSV) },
+			rate:    func() (float64, error) { return k6Rate(c.k6CSV) },
 			summary: func(*float64) (Numbers, error) { return k6Summary(c.k6CSV) }}
 	}
 	return source{live: func() (Numbers, error) { return Numbers{}, errNoNumbers },
+		rate:    func() (float64, error) { return 0, errNoNumbers },
 		summary: func(*float64) (Numbers, error) { return jsonSummary(c.summary) }}
 }
 
@@ -226,7 +235,8 @@ func run(c config) int {
 	}
 
 	var started struct {
-		RunID string `json:"run_id"`
+		RunID   string   `json:"run_id"`
+		Ceiling *Ceiling `json:"ceiling"`
 	}
 	if err := cl.post("/runs", map[string]string{"label": c.label, "tool": c.tool, "kind": c.kind, "commit": c.commit}, &started); err != nil {
 		fmt.Fprintln(os.Stderr, "pxlrun: could not register the start, the tool does not run:", err)
@@ -234,6 +244,12 @@ func run(c config) int {
 	}
 	id := started.RunID
 	fmt.Fprintf(os.Stderr, "pxlrun: run %s registered; RUN_ID=%s, send it as the header X-Run-Id\n", id, id)
+	ceiling := started.Ceiling
+	if !ceiling.active() {
+		ceiling = nil
+	} else {
+		fmt.Fprintf(os.Stderr, "pxlrun: the ceiling of this project: %s; pxlrun stops the tool above it\n", ceiling)
+	}
 
 	cmd := exec.Command(c.command[0], c.command[1:]...)
 	cmd.Stdin, cmd.Stdout, cmd.Stderr = os.Stdin, os.Stdout, os.Stderr
@@ -241,12 +257,27 @@ func run(c config) int {
 	if c.tool == "gatling" {
 		cmd.Env = append(cmd.Env, "GATLING_LIVE_STATS_FILE="+c.gatlingLive)
 	}
+	if ceiling != nil {
+		prepareTree(cmd)
+	}
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintln(os.Stderr, "pxlrun: could not start the tool:", err)
 		return 1 // the run gets no stop and ends as aborted after the grace time
 	}
+	start := time.Now()
+	var tr *tree
+	if ceiling != nil {
+		var err error
+		if tr, err = newTree(cmd); err != nil {
+			_ = cmd.Process.Kill()
+			fmt.Fprintln(os.Stderr, "pxlrun: could not watch the tool for the ceiling, so it does not run:", err)
+			return 1
+		}
+		defer tr.close()
+	}
 
-	// Ctrl-C reaches the tool directly (same console); pxlrun stays alive to send the stop.
+	// Ctrl-C reaches the tool directly (same console), or through pxlrun when the tool runs in a
+	// process group of its own; pxlrun stays alive to send the stop.
 	interrupts := make(chan os.Signal, 2)
 	signal.Notify(interrupts, os.Interrupt)
 	done := make(chan error, 1)
@@ -254,21 +285,51 @@ func run(c config) int {
 
 	ticker := time.NewTicker(c.beatEvery)
 	defer ticker.Stop()
+	var checks <-chan time.Time
+	var g *guard
+	if ceiling != nil {
+		g = newGuard(*ceiling, start)
+		g.noRate = c.noRate
+		t := time.NewTicker(c.ceilingEvery)
+		defer t.Stop()
+		checks = t.C
+	}
 	var maxLoad *float64
 	var waitErr error
+	var tripped string
 loop:
 	for {
 		select {
 		case waitErr = <-done:
 			break loop
 		case <-interrupts:
+			if tr != nil {
+				tr.interrupt()
+			}
 			fmt.Fprintf(os.Stderr, "pxlrun: interrupted; waiting up to %s for the tool to finish its report\n", c.stopGrace)
 			select {
 			case waitErr = <-done:
 			case <-time.After(c.stopGrace):
-				_ = cmd.Process.Kill()
+				if tr != nil {
+					_ = tr.kill()
+				} else {
+					_ = cmd.Process.Kill()
+				}
 				waitErr = <-done
 			}
+			break loop
+		case now := <-checks:
+			rate, err := src.rate()
+			why, msg := g.check(now, rate, err == nil)
+			if why == "" {
+				continue
+			}
+			fmt.Fprintf(os.Stderr, "pxlrun: ceiling: %s; pxlrun stops the tool\n", msg)
+			tripped = why
+			if err := tr.kill(); err != nil {
+				fmt.Fprintln(os.Stderr, "pxlrun: could not stop the tool, stop it yourself:", err)
+			}
+			waitErr = <-done
 			break loop
 		case <-ticker.C:
 			n, err := src.live()
@@ -288,22 +349,37 @@ loop:
 	}
 
 	code := exitCode(waitErr)
+	// What pxlrun itself returns: the tool's exit code, or ceilingExit when the ceiling stopped it
+	// (a killed tool has no exit code of its own worth passing on).
+	ret := code
+	if tripped != "" {
+		ret = ceilingExit
+	}
 	sum, err := src.summary(maxLoad)
 	if err != nil {
 		fmt.Fprintln(os.Stderr, "pxlrun: no summary from the tool, so no stop; the run ends as aborted:", err)
-		return code
+		return ret
 	}
 	stop := struct {
 		Numbers
 		ExitCode int `json:"exit_code"`
-	}{sum, code}
+		// Ceiling says why the ceiling stopped the tool; only a service that sent a ceiling gets it.
+		Ceiling string `json:"ceiling,omitempty"`
+	}{sum, code, tripped}
 	if err := cl.post("/runs/"+id+"/stop", stop, nil); err != nil {
 		fmt.Fprintln(os.Stderr, "pxlrun: stop not registered:", err)
-		return code
+		return ret
+	}
+	if tripped != "" {
+		fmt.Fprintf(os.Stderr, "pxlrun: run %s stopped by the ceiling (%s) and registered\n", id, tripped)
+		return ret
 	}
 	fmt.Fprintf(os.Stderr, "pxlrun: run %s stopped and registered (exit code %d)\n", id, code)
-	return code
+	return ret
 }
+
+// ceilingExit is pxlrun's exit code when the ceiling stopped the tool.
+const ceilingExit = 3
 
 func exitCode(err error) int {
 	if err == nil {

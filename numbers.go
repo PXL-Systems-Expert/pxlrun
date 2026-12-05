@@ -340,26 +340,35 @@ func k6Header(fh *os.File) error {
 	return nil
 }
 
-// k6Live gives the numbers of the last k6Window seconds. The last second may still be filling,
-// so the window ends at the start of the last timestamp in the file.
+// k6Live gives the numbers of the last k6Window seconds.
 func k6Live(path string) (Numbers, error) {
+	s, span, err := k6Last(path)
+	if err != nil {
+		return Numbers{}, err
+	}
+	return s.numbers(span, s.vus)
+}
+
+// k6Last gives the data points of the last k6Window seconds and the span they cover. The last
+// second may still be filling, so the window ends at the start of the last timestamp in the file.
+func k6Last(path string) (k6Stats, float64, error) {
 	fh, err := os.Open(path)
 	if err != nil {
-		return Numbers{}, errNoNumbers
+		return k6Stats{}, 0, errNoNumbers
 	}
 	defer fh.Close()
 	if err := k6Header(fh); err != nil {
-		return Numbers{}, err
+		return k6Stats{}, 0, err
 	}
 	info, err := fh.Stat()
 	if err != nil {
-		return Numbers{}, err
+		return k6Stats{}, 0, err
 	}
 	for size := int64(k6TailStart); ; size *= 2 {
 		start := max(info.Size()-size, 0)
 		buf := make([]byte, info.Size()-start)
 		if _, err := fh.ReadAt(buf, start); err != nil && !errors.Is(err, io.EOF) {
-			return Numbers{}, err
+			return k6Stats{}, 0, err
 		}
 		lines := strings.Split(string(buf), "\n")
 		if start > 0 {
@@ -379,7 +388,7 @@ func k6Live(path string) (Numbers, error) {
 		}
 		if len(points) == 0 {
 			if start == 0 {
-				return Numbers{}, errNoNumbers
+				return k6Stats{}, 0, errNoNumbers
 			}
 			continue
 		}
@@ -393,7 +402,7 @@ func k6Live(path string) (Numbers, error) {
 				s.add(p.metric, p.ts, p.v)
 			}
 		}
-		return s.numbers(span, s.vus)
+		return s, span, nil
 	}
 }
 
