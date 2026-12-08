@@ -18,7 +18,9 @@ Set your personal token in the environment, never on the command line:
 export PXL_RUN_TOKEN=rt_...          # PowerShell: $env:PXL_RUN_TOKEN = "rt_..."
 ```
 
-Or keep it in a `.env` file that Git ignores, as a line `PXL_RUN_TOKEN=rt_...`, and give `-env-file .env`. `pxlrun` reads only `PXL_RUN_TOKEN` and `PXL_RUN_URL` from that file; a value in the environment wins.
+Or keep it in a `.env` file that Git ignores, as a line `PXL_RUN_TOKEN=rt_...`, and give `-env-file .env`. `pxlrun` reads only `PXL_RUN_TOKEN` and `PXL_RUN_URL` from that file, and a value in that file wins over the environment.
+
+Each course has its own token: keep it in the `.env` of that course's repository, so a token of another course left in your shell does not register the run in that course. At the start of every run `pxlrun` says which course your token belongs to.
 
 `pxlrun` keeps the token to itself: the load tool and its scripts do not get `PXL_RUN_TOKEN` in their environment. The token goes only over https: `PXL_RUN_URL`, which you rarely need, must start with `https://` (plain `http://` only to `localhost`), and `pxlrun` follows no redirect.
 
@@ -59,7 +61,7 @@ pxlrun -label custom -kind other -tool other -summary out/summary.json -- ./my-t
 | `-csv` | Locust: the prefix you also pass to `locust --csv` |
 | `-k6-csv` | k6: the file you also pass to `k6 run --out csv=` |
 | `-summary` | other tools: the JSON file with the summary |
-| `-env-file` | a `.env` file to read `PXL_RUN_TOKEN` and `PXL_RUN_URL` from; a value in the environment wins |
+| `-env-file` | a `.env` file to read `PXL_RUN_TOKEN` and `PXL_RUN_URL` from; a value in that file wins over the environment |
 | `-commit` | the git commit of the system under test; by default `git rev-parse HEAD` in the current directory |
 | `-gatling-live` | Gatling: where the fork writes its live statistics; by default a temporary file |
 | `-beat` | the time between beats, 5 minutes by default |

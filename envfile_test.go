@@ -51,8 +51,11 @@ func TestParseFlagsEnvFile(t *testing.T) {
 	}
 
 	t.Setenv("PXL_RUN_TOKEN", "rt_env")
-	if c, err = parseFlags(args(writeEnvFile(t, "PXL_RUN_TOKEN=rt_file\n"))); err != nil || c.token != "rt_env" {
-		t.Fatalf("the environment wins: %q, %v", c.token, err)
+	if c, err = parseFlags(args(writeEnvFile(t, "PXL_RUN_TOKEN=rt_file\n"))); err != nil || c.token != "rt_file" {
+		t.Fatalf("the file wins over the environment: %q, %v", c.token, err)
+	}
+	if c, err = parseFlags(args(writeEnvFile(t, "OTHER=1\n"))); err != nil || c.token != "rt_env" {
+		t.Fatalf("without a token in the file, the environment: %q, %v", c.token, err)
 	}
 
 	t.Setenv("PXL_RUN_TOKEN", "")
@@ -64,5 +67,19 @@ func TestParseFlagsEnvFile(t *testing.T) {
 	}
 	if _, err = parseFlags(args(writeEnvFile(t, "PXL_RUN_TOKEN=rt_file\nPXL_RUN_URL=http://example.test/\n"))); err == nil {
 		t.Fatal("http to another host from the file must be refused")
+	}
+}
+
+func TestTokenProject(t *testing.T) {
+	r := strings.Repeat("a_b-", 8) // 32 characters, with underscores as base64url has them
+	for tok, want := range map[string]string{
+		"rt_2627-systemsexp_" + r: "2627-systemsexp",
+		"rt_pxl-relay_" + r:       "pxl-relay",
+		"rt_" + r:                 "",
+		"something-else":          "",
+	} {
+		if got := tokenProject(tok); got != want {
+			t.Errorf("tokenProject(%q) = %q, want %q", tok, got, want)
+		}
 	}
 }

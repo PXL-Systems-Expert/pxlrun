@@ -1,7 +1,8 @@
 // Command pxlrun runs a load test and registers it at the run service: a start before the tool
 // starts, a beat every 5 minutes while it runs, and a stop with the summary when it ends.
 //
-//	set PXL_RUN_TOKEN to your personal token (never on the command line), or give -env-file .env, then:
+//	set PXL_RUN_TOKEN to your personal token (never on the command line), or give -env-file .env
+//	(a token in that file wins over the environment), then:
 //
 //	pxlrun -env-file .env -label soak-2h -kind soak -tool locust -csv out/soak -- locust -f locustfile.py --headless --csv out/soak --csv-full-history ...
 //	pxlrun -label limit-1 -kind limit -tool gatling -- mvn gatling:test
@@ -70,7 +71,7 @@ func parseFlags(args []string) (config, error) {
 	fs.StringVar(&c.gatlingLive, "gatling-live", "", "gatling: where the gatling-live-stats fork writes its live statistics (default: a temporary file)")
 	fs.DurationVar(&c.beatEvery, "beat", 5*time.Minute, "time between beats")
 	fs.DurationVar(&c.stopGrace, "stop-grace", 60*time.Second, "after Ctrl-C, how long the tool gets to finish before it is killed")
-	envFile := fs.String("env-file", "", "a .env file to read PXL_RUN_TOKEN and PXL_RUN_URL from; a value in the environment wins")
+	envFile := fs.String("env-file", "", "a .env file to read PXL_RUN_TOKEN and PXL_RUN_URL from; a value in that file wins over the environment")
 	if err := fs.Parse(args); err != nil {
 		return c, err
 	}
@@ -83,11 +84,13 @@ func parseFlags(args []string) (config, error) {
 			return c, fmt.Errorf("-env-file: %w", err)
 		}
 	}
+	// A value in the -env-file wins: each course has its own token, and a token of another course
+	// left in the shell must not register this run in that course.
 	setting := func(k string) string {
-		if v := strings.TrimSpace(os.Getenv(k)); v != "" {
+		if v := fileEnv[k]; v != "" {
 			return v
 		}
-		return fileEnv[k]
+		return strings.TrimSpace(os.Getenv(k))
 	}
 	rawURL := setting("PXL_RUN_URL")
 	if rawURL == "" {
@@ -317,7 +320,19 @@ func sourceFor(c *config) source {
 		summary: func(*float64) (Numbers, error) { return jsonSummary(c.summary) }}
 }
 
+// tokenProject gives the course of a run token, "rt_<project>_<32 characters>", or "" for another form.
+func tokenProject(token string) string {
+	const random = 32
+	if !strings.HasPrefix(token, "rt_") || len(token) < len("rt_")+2+random || token[len(token)-random-1] != '_' {
+		return ""
+	}
+	return token[len("rt_") : len(token)-random-1]
+}
+
 func run(c config) int {
+	if p := tokenProject(c.token); p != "" {
+		fmt.Fprintf(os.Stderr, "pxlrun: this run registers in the course of your token: %s\n", p)
+	}
 	cl := &client{base: c.url, token: c.token, http: newHTTPClient(), backoff: 3 * time.Second}
 	if c.tool == "gatling" && c.gatlingLive == "" {
 		dir, err := os.MkdirTemp("", "pxlrun-gatling-")
