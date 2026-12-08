@@ -35,7 +35,7 @@ func TestReadEnvFile(t *testing.T) {
 
 func TestParseFlagsEnvFile(t *testing.T) {
 	args := func(file string) []string {
-		return []string{"-env-file", file, "-label", "a", "-kind", "soak", "-tool", "gatling", "-commit", "c", "--", "x"}
+		return []string{"-env-file", file, "-label", "a", "-kind", "soak", "-tool", "gatling", "-commit", "abcdef0", "--", "x"}
 	}
 	t.Setenv("PXL_RUN_URL", "")
 

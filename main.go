@@ -5,8 +5,8 @@
 //	(a token in that file wins over the environment), then:
 //
 //	pxlrun -env-file .env -label soak-2h -kind soak -tool locust -csv out/soak -- locust -f locustfile.py --headless --csv out/soak --csv-full-history ...
-//	pxlrun -label limit-1 -kind limit -tool gatling -- mvn gatling:test
-//	pxlrun -label limit-2 -kind limit -tool k6 -k6-csv out/limit-2.csv -- k6 run --out csv=out/limit-2.csv script.js
+//	pxlrun -label breakpoint-1 -kind breakpoint -tool gatling -- mvn gatling:test
+//	pxlrun -label breakpoint-2 -kind breakpoint -tool k6 -k6-csv out/breakpoint-2.csv -- k6 run --out csv=out/breakpoint-2.csv script.js
 //	pxlrun -label custom -kind other -tool other -summary out/summary.json -- ./my-tool
 //
 // The tool gets the run ID in the environment variable RUN_ID; your test sends it as the header
@@ -45,6 +45,8 @@ type config struct {
 	gatlingLive          string
 	beatEvery, stopGrace time.Duration
 	command              []string
+	// commitFromHead is set when the commit came from git rev-parse HEAD, not from -commit.
+	commitFromHead bool
 	// ceilingEvery and noRate are ceilingEvery and ceilingNoRate; the tests make them shorter.
 	ceilingEvery, noRate time.Duration
 }
@@ -62,7 +64,7 @@ func parseFlags(args []string) (config, error) {
 	fs := flag.NewFlagSet("pxlrun", flag.ContinueOnError)
 	var c config
 	fs.StringVar(&c.label, "label", "", "name of the run, 1-64 of A-Z a-z 0-9 . _ : - (required)")
-	fs.StringVar(&c.kind, "kind", "", "limit, soak, compare, continuous or other (required)")
+	fs.StringVar(&c.kind, "kind", "", "the kind of run, see the list below (required)")
 	fs.StringVar(&c.tool, "tool", "", "locust, gatling, k6 or other (required)")
 	fs.StringVar(&c.commit, "commit", "", "git commit of the system under test (default: git rev-parse HEAD here)")
 	fs.StringVar(&c.csvPrefix, "csv", "", "locust: the prefix you pass to locust --csv (required for -tool locust)")
@@ -72,6 +74,11 @@ func parseFlags(args []string) (config, error) {
 	fs.DurationVar(&c.beatEvery, "beat", 5*time.Minute, "time between beats")
 	fs.DurationVar(&c.stopGrace, "stop-grace", 60*time.Second, "after Ctrl-C, how long the tool gets to finish before it is killed")
 	envFile := fs.String("env-file", "", "a .env file to read PXL_RUN_TOKEN and PXL_RUN_URL from; a value in that file wins over the environment")
+	fs.Usage = func() {
+		fmt.Fprintln(fs.Output(), "Usage: pxlrun [flags] -- <load tool command>")
+		fs.PrintDefaults()
+		fmt.Fprint(fs.Output(), "\nKinds:\n"+kindList())
+	}
 	if err := fs.Parse(args); err != nil {
 		return c, err
 	}
@@ -109,6 +116,10 @@ func parseFlags(args []string) (config, error) {
 		return c, errors.New("set PXL_RUN_TOKEN to your personal token, or give -env-file .env")
 	case c.label == "" || c.kind == "" || c.tool == "":
 		return c, errors.New("-label, -kind and -tool are required")
+	case !reLabel.MatchString(c.label):
+		return c, errors.New("-label is 1 to 64 of A-Z a-z 0-9 . _ : -")
+	case !knownKind(c.kind):
+		return c, fmt.Errorf("-kind %q is not a kind; the kinds:\n%s", c.kind, kindList())
 	case len(c.command) == 0:
 		return c, errors.New("give the load tool command after --")
 	case c.tool == "locust" && c.csvPrefix == "":
@@ -130,6 +141,13 @@ func parseFlags(args []string) (config, error) {
 			return c, errors.New("no -commit given and git rev-parse HEAD failed here")
 		}
 		c.commit = strings.TrimSpace(string(out))
+		c.commitFromHead = true
+	}
+	if !reCommit.MatchString(c.commit) {
+		return c, errors.New("-commit is 7 to 40 lower-case hex characters, such as the output of git rev-parse HEAD")
+	}
+	if err := checkCommand(c); err != nil {
+		return c, err
 	}
 	return c, nil
 }
@@ -343,8 +361,8 @@ func run(c config) int {
 		c.gatlingLive = filepath.Join(dir, "live.json")
 	}
 	src := sourceFor(&c)
-	if c.tool == "k6" && !strings.Contains(strings.Join(c.command, " "), filepath.Base(c.k6CSV)) {
-		fmt.Fprintf(os.Stderr, "pxlrun: warning: the command has no --out csv=%s, so pxlrun gets no numbers from k6\n", c.k6CSV)
+	if c.commitFromHead && dirtyTree() {
+		fmt.Fprintf(os.Stderr, "pxlrun: warning: the run registers commit %s, but your working tree has changes that are not committed\n", c.commit[:min(10, len(c.commit))])
 	}
 
 	var started struct {
@@ -488,6 +506,9 @@ loop:
 		return ret
 	}
 	fmt.Fprintf(os.Stderr, "pxlrun: run %s stopped and registered (exit code %d)\n", id, code)
+	if took := time.Since(start); c.kind == "soak" && took < soakMinimum {
+		fmt.Fprintf(os.Stderr, "pxlrun: warning: this soak run took %s; a soak test in Systems Expert lasts at least %s\n", took.Round(time.Second), soakMinimum)
+	}
 	return ret
 }
 

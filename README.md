@@ -37,14 +37,14 @@ pxlrun -env-file .env -label soak-2h -kind soak -tool locust -csv out/soak -- \
 Gatling, with the gatling-live-stats fork (see below):
 
 ```bash
-pxlrun -label limit-1 -kind limit -tool gatling -- mvn gatling:test
+pxlrun -label breakpoint-1 -kind breakpoint -tool gatling -- mvn gatling:test
 ```
 
 k6, with the same CSV file for both:
 
 ```bash
-pxlrun -label limit-2 -kind limit -tool k6 -k6-csv out/limit-2.csv -- \
-  k6 run --out csv=out/limit-2.csv script.js
+pxlrun -label breakpoint-2 -kind breakpoint -tool k6 -k6-csv out/breakpoint-2.csv -- \
+  k6 run --out csv=out/breakpoint-2.csv script.js
 ```
 
 Another tool, which writes a JSON summary with `rps`, `p50`, `p95`, `p99`, `error_rate` and optionally `load`:
@@ -56,7 +56,7 @@ pxlrun -label custom -kind other -tool other -summary out/summary.json -- ./my-t
 | Flag | Meaning |
 | --- | --- |
 | `-label` | the name of the run: 1 to 64 of `A-Z a-z 0-9 . _ : -` |
-| `-kind` | `limit`, `soak`, `compare`, `continuous` or `other` |
+| `-kind` | the kind of run, see [Kinds](#kinds) |
 | `-tool` | `locust`, `gatling`, `k6` or `other` |
 | `-csv` | Locust: the prefix you also pass to `locust --csv` |
 | `-k6-csv` | k6: the file you also pass to `k6 run --out csv=` |
@@ -66,6 +66,37 @@ pxlrun -label custom -kind other -tool other -summary out/summary.json -- ./my-t
 | `-gatling-live` | Gatling: where the fork writes its live statistics; by default a temporary file |
 | `-beat` | the time between beats, 5 minutes by default |
 | `-stop-grace` | after Ctrl-C, how long the tool gets to finish its report, 60 seconds by default |
+
+## Kinds
+
+The first six are the load test types of the [k6 docs](https://grafana.com/docs/k6/latest/testing-guides/test-types/). Start with a smoke test: if your script does not work, all other results are worthless.
+
+| Kind | The run |
+| --- | --- |
+| `smoke` | a first short run: do your system and your test script work |
+| `average` | the normal load |
+| `stress` | a load above the normal load |
+| `spike` | a sudden, short peak, and the recovery after it |
+| `soak` | hours at a steady load |
+| `breakpoint` | raise the load until the system stops meeting its targets: the limit |
+| `compare` | the runs before and after a change, at the same load |
+| `continuous` | the continuous synthetic traffic |
+| `limit` | the older name of `breakpoint`, still accepted |
+| `other` | any other run |
+
+`pxlrun -h` lists them too.
+
+## Checks before the start
+
+`pxlrun` refuses to start a run that would end without numbers or a summary:
+
+- an unknown kind, a label or a commit the service refuses
+- `-csv` and `locust --csv`, or `-k6-csv` and `k6 --out csv=`, that differ; or a `locust` or `k6` command without that flag
+- Locust without `--csv-full-history` for `-kind breakpoint`, `soak` or `compare`, and with it for `-kind continuous`, where that history grows without end
+
+When the command is a script, a Makefile or a container, `pxlrun` cannot see the tool's flags and does not check them.
+
+It warns, and still runs, when the commit is taken from `git rev-parse HEAD` and the working tree has changes that are not committed, and at the stop of a soak run shorter than 2 hours.
 
 ## The run ID
 

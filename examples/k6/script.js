@@ -2,7 +2,7 @@
 //
 // Run it through the launcher, with the same CSV file for pxlrun and k6:
 //
-//   pxlrun -label smoke -kind other -tool k6 -k6-csv out/smoke.csv -- \
+//   pxlrun -label smoke -kind smoke -tool k6 -k6-csv out/smoke.csv -- \
 //       k6 run --out csv=out/smoke.csv -e BASE_URL=https://your-gateway script.js
 //
 // With --out csv, k6 adds the data points to out/smoke.csv every second; pxlrun reads the live

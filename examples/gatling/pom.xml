@@ -7,7 +7,7 @@
   with id "gatling-live-stats" in ~/.m2/settings.xml, with your GitHub username and a personal access
   token (classic) with the scope read:packages.
 
-  Run it through the launcher (see the README): pxlrun -label smoke -kind other -tool gatling, then a
+  Run it through the launcher (see the README): pxlrun -label smoke -kind smoke -tool gatling, then a
   double dash, then: mvn gatling:test
 -->
 <project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"

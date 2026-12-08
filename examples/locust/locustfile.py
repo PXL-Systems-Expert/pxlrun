@@ -2,7 +2,7 @@
 
 Run it through the launcher, with the same CSV prefix for pxlrun and Locust:
 
-    pxlrun -label smoke -kind other -tool locust -csv out/smoke -- \
+    pxlrun -label smoke -kind smoke -tool locust -csv out/smoke -- \
         locust -f locustfile.py --headless -u 20 -r 5 -t 30s --host https://your-gateway \
                --csv out/smoke --csv-full-history
 
